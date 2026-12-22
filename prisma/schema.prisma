@@ -1,0 +1,214 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ---------- NextAuth ----------
+
+model User {
+  id            String    @id @default(cuid())
+  name          String?
+  email         String?   @unique
+  emailVerified DateTime?
+  image         String?
+  createdAt     DateTime  @default(now())
+
+  accounts     Account[]
+  sessions     Session[]
+  applications Application[]
+  emails       EmailRecord[]
+  syncState    SyncState?
+  senderRules  SenderRule[]
+}
+
+model Account {
+  id                String  @id @default(cuid())
+  userId            String
+  type              String
+  provider          String
+  providerAccountId String
+  refresh_token     String? @db.Text
+  access_token      String? @db.Text
+  expires_at        Int?
+  token_type        String?
+  scope             String?
+  id_token          String? @db.Text
+  session_state     String?
+  /// Google sends this for apps in "Testing" mode (refresh tokens expire after 7 days)
+  refresh_token_expires_in Int?
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([provider, providerAccountId])
+}
+
+model Session {
+  id           String   @id @default(cuid())
+  sessionToken String   @unique
+  userId       String
+  expires      DateTime
+  user         User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+}
+
+model VerificationToken {
+  identifier String
+  token      String   @unique
+  expires    DateTime
+
+  @@unique([identifier, token])
+}
+
+// ---------- AppTrail ----------
+
+enum Stage {
+  WISHLIST
+  APPLIED
+  ASSESSMENT
+  INTERVIEW
+  OFFER
+  REJECTED
+}
+
+enum Source {
+  LINKEDIN
+  NAUKRI
+  REFERRAL
+  COMPANY_SITE
+  OTHER
+}
+
+enum ChangeVia {
+  MANUAL
+  EMAIL
+  IMPORT
+}
+
+model Application {
+  id              String    @id @default(cuid())
+  userId          String
+  company         String
+  /// Normalised company name used to match incoming emails ("Acme Technologies Pvt Ltd" -> "acme")
+  companyKey      String
+  role            String    @default("")
+  stage           Stage     @default(WISHLIST)
+  source          Source    @default(OTHER)
+  url             String?
+  location        String?
+  notes           String?   @db.Text
+  /// Sort order inside its Kanban column
+  position        Int       @default(0)
+  appliedAt       DateTime?
+  /// First time the company replied (assessment, interview, offer or rejection)
+  firstResponseAt DateTime?
+  lastActivityAt  DateTime  @default(now())
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+
+  user   User          @relation(fields: [userId], references: [id], onDelete: Cascade)
+  events StageEvent[]
+  emails EmailRecord[]
+
+  @@index([userId, stage, position])
+  @@index([userId, companyKey])
+}
+
+/// Every stage change, so the funnel and response times can be computed later.
+model StageEvent {
+  id            String    @id @default(cuid())
+  applicationId String
+  fromStage     Stage?
+  toStage       Stage
+  via           ChangeVia @default(MANUAL)
+  at            DateTime  @default(now())
+
+  application Application @relation(fields: [applicationId], references: [id], onDelete: Cascade)
+
+  @@index([applicationId, at])
+}
+
+enum EmailCategory {
+  APPLICATION_CONFIRMATION
+  ASSESSMENT_INVITE
+  INTERVIEW_INVITE
+  REJECTION
+  OFFER
+  IRRELEVANT
+}
+
+enum EmailStatus {
+  /// Change was applied to a card automatically
+  AUTO_APPLIED
+  /// Low confidence: waiting in the review queue
+  PENDING_REVIEW
+  /// User accepted from the review queue
+  ACCEPTED
+  /// User dismissed from the review queue
+  DISMISSED
+  /// Not job related, or no change needed
+  IGNORED
+}
+
+/// Privacy: only the Gmail message id plus fields extracted by the classifier are stored.
+/// Subjects and bodies are processed in memory during sync and never written to the database.
+model EmailRecord {
+  id             String           @id @default(cuid())
+  userId         String
+  gmailMessageId String
+  receivedAt     DateTime
+  senderDomain   String?
+  category       EmailCategory
+  confidence     Float
+  company        String?
+  role           String?
+  source         Source?
+  proposedStage  Stage?
+  status         EmailStatus
+  /// Short machine-written reason, e.g. "matched 2 cards for acme" (never email text)
+  reason         String?
+  applicationId  String?
+  createdAt      DateTime         @default(now())
+
+  user        User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  application Application? @relation(fields: [applicationId], references: [id], onDelete: SetNull)
+
+  @@unique([userId, gmailMessageId])
+  @@index([userId, status])
+}
+
+model SyncState {
+  userId       String    @id
+  lastSyncedAt DateTime?
+  lastError    String?
+  lastStats    Json?
+  running      Boolean   @default(false)
+  updatedAt    DateTime  @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+}
+
+enum SenderAction {
+  /// Emails from this domain are about `company`
+  COMPANY
+  /// Skip emails from this domain
+  IGNORE
+}
+
+/// Learned from the user's review decisions. Only for an employer's own domain:
+/// shared domains (job boards, ATS vendors, Gmail) are never learned.
+model SenderRule {
+  id           String       @id @default(cuid())
+  userId       String
+  senderDomain String
+  action       SenderAction
+  company      String?
+  createdAt    DateTime     @default(now())
+  updatedAt    DateTime     @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, senderDomain])
+}
